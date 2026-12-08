@@ -1,0 +1,8 @@
+  #!/usr/bin/env bash
+  # Usage: idea [folder]   (defaults to the current directory)
+  set -euo pipefail
+
+  dir="${1:-.}"
+  [[ -d "$dir" ]] || { echo "idea: not a directory: $dir" >&2; exit 1; }
+
+  open -na "IntelliJ IDEA" --args "$(cd "$dir" && pwd)"
