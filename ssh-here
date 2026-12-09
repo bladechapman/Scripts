@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+
+# Makes this Mac reachable over SSH and prints its address.
+#
+#   1. Turns on Remote Login (sshd) if it is off.
+#   2. Creates any missing SSH host keys.
+#   3. Prints ssh://USER@ADDRESS for the interface that carries the default
+#      route, such as utun5 while a VPN is connected or en0 on Wi-Fi.
+#
+# Root is needed only when step 1 or 2 has something to change. The script
+# never prompts for a password: without root it stops at once, so rerun it
+# with sudo.
+#
+# The address goes to stdout and everything else goes to stderr, so
+# `ssh-here | pbcopy` copies just the address.
+#
+# usage: ssh-here
+
+set -euo pipefail
+
+prog=${0##*/}
+sshd_label=com.openssh.sshd
+sshd_plist=/System/Library/LaunchDaemons/ssh.plist
+
+die() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+    exit 1
+}
+
+note() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+}
+
+as_root() {
+    if [ "$EUID" -eq 0 ]; then "$@"; else sudo -n "$@"; fi
+}
+
+# Remote Login is on when sshd's launchd job is loaded and not disabled.
+# sshd starts on demand, so "not running" is normal while it's on.
+remote_login_on() {
+    launchctl print "system/$sshd_label" >/dev/null 2>&1 &&
+        ! launchctl print-disabled system 2>/dev/null |
+            grep -Eq "\"$sshd_label\" => (disabled|true)"
+}
+
+missing_host_keys() {
+    local type
+    for type in rsa ecdsa ed25519; do
+        [ -e "/etc/ssh/ssh_host_${type}_key" ] || printf '%s ' "$type"
+    done
+}
+
+[ "$(uname -s)" = Darwin ] || die "this script only supports macOS"
+
+# The account the phone logs in as, even when run with sudo.
+user=${SUDO_USER:-$(id -un)}
+
+# Work out what needs changing before asking for root.
+needs=()
+remote_login_on || needs+=("turn on Remote Login")
+missing=$(missing_host_keys)
+[ -z "$missing" ] || needs+=("create host keys (${missing% })")
+
+if [ "${#needs[@]}" -gt 0 ] && [ "$EUID" -ne 0 ] && ! sudo -n true 2>/dev/null; then
+    reasons=$(printf '%s, ' "${needs[@]}")
+    die "root is needed to ${reasons%, }; rerun with: sudo $prog"
+fi
+
+# 1. Remote Login
+if ! remote_login_on; then
+    note "turning on Remote Login"
+    as_root launchctl enable "system/$sshd_label" ||
+        die "launchctl could not enable $sshd_label"
+    # bootstrap fails harmlessly if the job is already loaded, so check the
+    # result rather than the exit status.
+    as_root launchctl bootstrap system "$sshd_plist" 2>/dev/null || true
+    if ! remote_login_on; then
+        # systemsetup needs Full Disk Access for the terminal app on recent macOS.
+        as_root systemsetup -f -setremotelogin on >/dev/null 2>&1 || true
+    fi
+    remote_login_on || die "could not turn on Remote Login; turn it on in System Settings > General > Sharing, or give your terminal Full Disk Access and rerun"
+fi
+
+# Remote Login can be limited to certain users. If it is, check this one is allowed.
+if dseditgroup -o read com.apple.access_ssh >/dev/null 2>&1 &&
+    ! dseditgroup -o checkmember -m "$user" com.apple.access_ssh >/dev/null 2>&1; then
+    note "warning: Remote Login is limited to certain users and $user is not one; allow $user in System Settings > General > Sharing > Remote Login"
+fi
+
+# 2. Host keys
+if [ -n "$(missing_host_keys)" ]; then
+    note "creating host keys"
+    # -A creates every default key type that is missing and leaves existing keys alone.
+    as_root ssh-keygen -A >/dev/null || die "ssh-keygen could not create host keys"
+    [ -z "$(missing_host_keys)" ] || die "host keys still missing: $(missing_host_keys)"
+fi
+
+# 3. Address on the interface that carries the default route
+iface=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2; exit }')
+[ -n "$iface" ] || die "no default route; is this Mac connected to a network?"
+
+addr=$(ifconfig "$iface" 2>/dev/null | awk '/inet / { print $2; exit }')
+[ -n "$addr" ] || die "$iface carries the default route but has no IPv4 address"
+
+case $iface in
+    utun*) note "default route is $iface, a tunnel; only devices on the same VPN can reach $addr" ;;
+    *) note "default route is $iface" ;;
+esac
+
+# Compare this with the fingerprint the phone shows on its first connection.
+if fingerprint=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null); then
+    note "host key: $fingerprint"
+fi
+
+printf 'ssh://%s@%s\n' "$user" "$addr"
