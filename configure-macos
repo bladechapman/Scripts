@@ -86,6 +86,14 @@ run defaults write com.apple.WindowManager HideDesktop -bool true
 # no margins between tiled windows
 run defaults write com.apple.WindowManager EnableTiledWindowMargins -bool false
 
+echo "==> Safari"
+# Safari's prefs live in its sandbox container; writing them requires the
+# terminal to have Full Disk Access. Takes effect the next time Safari launches.
+# always show the tab bar, even with a single tab (View > Always Show Tab Bar)
+run defaults write com.apple.Safari AlwaysShowTabBar -bool true
+# show the favorites bar (View > Show Favorites Bar)
+run defaults write com.apple.Safari ShowFavoritesBar-v2 -bool true
+
 echo "==> Applying"
 run killall Dock Finder SystemUIServer 2>/dev/null || true
 run /System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u
