@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+
+# Applies personal macOS settings that differ from the system defaults.
+# Settings already at their macOS default (accessibility, key repeat, input
+# sources, mouse, etc.) are intentionally left untouched.
+#
+# usage: configure-macos [--dry-run]
+
+set -euo pipefail
+
+DRY_RUN=0
+[ "${1:-}" = "--dry-run" ] && DRY_RUN=1
+
+run() {
+    echo "+ $*"
+    [ "$DRY_RUN" -eq 1 ] || "$@"
+}
+
+# disable a system shortcut while keeping its key binding, so it can be re-enabled in Settings
+disable_hotkey() {
+    local id="$1" char="$2" key="$3" mods="$4"
+    # XML fragment (not old-style plist syntax, which would store the numbers as strings)
+    run defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add "$id" \
+        "<dict><key>enabled</key><false/><key>value</key><dict><key>parameters</key><array><integer>$char</integer><integer>$key</integer><integer>$mods</integer></array><key>type</key><string>standard</string></dict></dict>"
+}
+
+echo "==> Keyboard: Caps Lock -> Escape (built-in keyboard)"
+# HID usage 0x700000039 = Caps Lock, 0x700000029 = Escape. 0-0-0 = Apple internal keyboard.
+run defaults -currentHost write -g com.apple.keyboard.modifiermapping.0-0-0 -array \
+    '<dict><key>HIDKeyboardModifierMappingDst</key><integer>30064771113</integer><key>HIDKeyboardModifierMappingSrc</key><integer>30064771129</integer></dict>'
+# apply immediately to the built-in keyboard (the defaults key above persists it across logins)
+run hidutil property --matching '{"VendorID":0,"ProductID":0}' \
+    --set '{"UserKeyMapping":[{"HIDKeyboardModifierMappingSrc":0x700000039,"HIDKeyboardModifierMappingDst":0x700000029}]}' >/dev/null
+
+echo "==> Keyboard shortcuts"
+# input sources: select previous (^Space) / next (^⌥Space)
+disable_hotkey 60 32 49 262144
+disable_hotkey 61 32 49 786432
+# Spotlight: Finder search window (⌥⌘Space)
+disable_hotkey 65 32 49 1572864
+# Windows > tiling: fn^ arrows (tile halves) and fn^⇧ arrows (arrange)
+disable_hotkey 240 65535 123 8650752
+disable_hotkey 241 65535 124 8650752
+disable_hotkey 242 65535 126 8650752
+disable_hotkey 243 65535 125 8650752
+disable_hotkey 248 65535 123 8781824
+disable_hotkey 249 65535 124 8781824
+disable_hotkey 250 65535 126 8781824
+disable_hotkey 251 65535 125 8781824
+# Windows > tiling: remaining entries in the group (no default key binding)
+for id in 244 245 246 247 256 257 258; do
+    disable_hotkey "$id" 65535 65535 0
+done
+
+echo "==> Trackpad"
+for domain in com.apple.AppleMultitouchTrackpad com.apple.driver.AppleBluetoothMultitouch.trackpad; do
+    # tap to click
+    run defaults write "$domain" Clicking -bool true
+    # three-finger drag (frees three-finger swipes, which macOS then disables)
+    run defaults write "$domain" TrackpadThreeFingerDrag -bool true
+    run defaults write "$domain" TrackpadThreeFingerHorizSwipeGesture -int 0
+    run defaults write "$domain" TrackpadThreeFingerVertSwipeGesture -int 0
+    # no Notification Center swipe from the right edge
+    run defaults write "$domain" TrackpadTwoFingerFromRightEdgeSwipeGesture -int 0
+done
+run defaults -currentHost write -g com.apple.mouse.tapBehavior -int 1
+run defaults -currentHost write -g com.apple.trackpad.threeFingerDragGesture -int 1
+run defaults -currentHost write -g com.apple.trackpad.threeFingerHorizSwipeGesture -int 0
+run defaults -currentHost write -g com.apple.trackpad.threeFingerVertSwipeGesture -int 0
+run defaults -currentHost write -g com.apple.trackpad.twoFingerFromRightEdgeSwipeGesture -int 0
+# tracking speed
+run defaults write -g com.apple.trackpad.scaling -float 1.5
+
+echo "==> Dock"
+run defaults write com.apple.dock autohide -bool true
+run defaults write com.apple.dock tilesize -int 48
+run defaults write com.apple.dock show-recents -bool false
+
+echo "==> Finder"
+# list view
+run defaults write com.apple.finder FXPreferredViewStyle -string Nlsv
+
+echo "==> Desktop & windows"
+# click wallpaper to reveal desktop: only in Stage Manager
+run defaults write com.apple.WindowManager HideDesktop -bool true
+# no margins between tiled windows
+run defaults write com.apple.WindowManager EnableTiledWindowMargins -bool false
+
+echo "==> Applying"
+run killall Dock Finder SystemUIServer 2>/dev/null || true
+run /System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u
+
+echo "==> Text replacements"
+# There's no supported CLI for these, and they sync via iCloud. If any are
+# missing, generate an import file to drag into the Text Replacements list.
+REPLACEMENTS_DB="$HOME/Library/KeyboardServices/TextReplacements.db"
+existing=$(sqlite3 "$REPLACEMENTS_DB" "select ZSHORTCUT from ZTEXTREPLACEMENTENTRY where ZWASDELETED=0;" 2>/dev/null || true)
+missing=0
+for shortcut in /tableflip /lenny /shrug; do
+    grep -qxF -- "$shortcut" <<<"$existing" || missing=1
+done
+if [ "$missing" -eq 0 ]; then
+    echo "already present, skipping"
+elif [ "$DRY_RUN" -eq 1 ]; then
+    echo "+ would generate a Text Replacements import file"
+else
+    IMPORT_FILE="$HOME/Downloads/Text Substitutions.plist"
+    cat >"$IMPORT_FILE" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+    <dict><key>phrase</key><string>(╯°□°)╯︵ ┻━┻</string><key>shortcut</key><string>/tableflip</string></dict>
+    <dict><key>phrase</key><string>( ͡° ͜ʖ ͡°)</string><key>shortcut</key><string>/lenny</string></dict>
+    <dict><key>phrase</key><string>¯\_(ツ)_/¯</string><key>shortcut</key><string>/shrug</string></dict>
+</array>
+</plist>
+EOF
+    echo "wrote $IMPORT_FILE"
+    echo "drag it into System Settings > Keyboard > Text Replacements… to import"
+    open -R "$IMPORT_FILE"
+    open "x-apple.systempreferences:com.apple.Keyboard-Settings.extension"
+fi
+
+echo "Done. Log out and back in for every trackpad and keyboard change to take full effect."
